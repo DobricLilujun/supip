@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .crypto_util import CryptoError, KeyBundle, load_key_bundle, verify_and_decrypt
+from .notifier import EmailConfig, EmailNotifier
 from .web_ui import DASHBOARD_HTML
 
 LOG = logging.getLogger("supip.server")
@@ -55,10 +56,20 @@ class NodeStore:
                     last_seen INTEGER NOT NULL DEFAULT 0,
                     first_seen INTEGER NOT NULL DEFAULT 0,
                     ip_changed_at INTEGER NOT NULL DEFAULT 0,
-                    wan_change_count INTEGER NOT NULL DEFAULT 0
+                    wan_change_count INTEGER NOT NULL DEFAULT 0,
+                    alert_offline INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            # Lightweight schema migration for existing SQLite databases
+            cols = {
+                r["name"]
+                for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            if "alert_offline" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN alert_offline INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ip_history (
@@ -75,7 +86,7 @@ class NodeStore:
                 "CREATE INDEX IF NOT EXISTS idx_ip_history_time ON ip_history(changed_at DESC)"
             )
 
-    def upsert_report(self, payload: dict[str, Any], wan_ip: str, now_ts: int) -> None:
+    def upsert_report(self, payload: dict[str, Any], wan_ip: str, now_ts: int) -> dict[str, Any]:
         node_id = str(payload.get("id", "")).strip()[:64]
         if not node_id:
             raise ValueError("Missing node id")
@@ -98,10 +109,23 @@ class NodeStore:
         lan_json = json.dumps(lan_ips, separators=(",", ":"))
         primary_lan = lan_ips[0] if lan_ips else ""
 
+        events: dict[str, Any] = {
+            "node_id": node_id,
+            "os_tag": os_tag,
+            "wan_ip": wan_ip,
+            "lan_ips": lan_ips,
+            "mem_used_mib": mem_used,
+            "mem_total_mib": mem_total,
+            "wan_changed": None,
+            "lan_changed": None,
+            "recovered_from_offline": False,
+            "downtime_sec": 0,
+        }
+
         with self._lock, self._conn:
             row = self._conn.execute(
-                "SELECT wan_ip, lan_ips, first_seen, ip_changed_at, wan_change_count "
-                "FROM nodes WHERE node_id = ?",
+                "SELECT wan_ip, lan_ips, first_seen, last_seen, ip_changed_at, "
+                "wan_change_count, alert_offline FROM nodes WHERE node_id = ?",
                 (node_id,),
             ).fetchone()
 
@@ -111,8 +135,8 @@ class NodeStore:
                     INSERT INTO nodes (
                         node_id, os_tag, status, mem_used_mib, mem_total_mib,
                         uptime_sec, lan_ips, wan_ip, interval_sec, client_ts,
-                        last_seen, first_seen, ip_changed_at, wan_change_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+                        last_seen, first_seen, ip_changed_at, wan_change_count, alert_offline
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
                     """,
                     (
                         node_id,
@@ -141,9 +165,15 @@ class NodeStore:
                 ip_changed_at = row["ip_changed_at"]
                 wan_change_count = row["wan_change_count"]
 
+                if int(row["alert_offline"] or 0) == 1:
+                    events["recovered_from_offline"] = True
+                    events["downtime_sec"] = max(0, now_ts - int(row["last_seen"] or now_ts))
+                    LOG.info("Node recovered online: id=%s", node_id)
+
                 if wan_ip and prev_wan and wan_ip != prev_wan:
                     ip_changed_at = now_ts
                     wan_change_count += 1
+                    events["wan_changed"] = (prev_wan, wan_ip)
                     self._conn.execute(
                         "INSERT INTO ip_history (node_id, kind, old_ip, new_ip, changed_at) "
                         "VALUES (?, 'wan', ?, ?, ?)",
@@ -153,6 +183,7 @@ class NodeStore:
 
                 if primary_lan and prev_primary_lan and primary_lan != prev_primary_lan:
                     ip_changed_at = now_ts
+                    events["lan_changed"] = (prev_primary_lan, primary_lan)
                     self._conn.execute(
                         "INSERT INTO ip_history (node_id, kind, old_ip, new_ip, changed_at) "
                         "VALUES (?, 'lan', ?, ?, ?)",
@@ -160,12 +191,16 @@ class NodeStore:
                     )
                     LOG.info("LAN IP changed: id=%s %s -> %s", node_id, prev_primary_lan, primary_lan)
 
+                effective_wan = wan_ip or prev_wan
+                events["wan_ip"] = effective_wan
+
                 self._conn.execute(
                     """
                     UPDATE nodes SET
                         os_tag = ?, status = ?, mem_used_mib = ?, mem_total_mib = ?,
                         uptime_sec = ?, lan_ips = ?, wan_ip = ?, interval_sec = ?,
-                        client_ts = ?, last_seen = ?, ip_changed_at = ?, wan_change_count = ?
+                        client_ts = ?, last_seen = ?, ip_changed_at = ?,
+                        wan_change_count = ?, alert_offline = 0
                     WHERE node_id = ?
                     """,
                     (
@@ -175,7 +210,7 @@ class NodeStore:
                         mem_total,
                         uptime_sec,
                         lan_json,
-                        wan_ip or prev_wan,
+                        effective_wan,
                         interval_sec,
                         client_ts,
                         now_ts,
@@ -195,6 +230,41 @@ class NodeStore:
                     """,
                     (MAX_HISTORY_ROWS,),
                 )
+        return events
+
+    def detect_newly_offline(self, now_ts: int | None = None) -> list[dict[str, Any]]:
+        """Find nodes that just crossed their offline threshold and mark alert_offline=1."""
+        now = int(time.time()) if now_ts is None else now_ts
+        newly_offline: list[dict[str, Any]] = []
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT node_id, os_tag, wan_ip, lan_ips, interval_sec, last_seen "
+                "FROM nodes WHERE alert_offline = 0"
+            ).fetchall()
+            for r in rows:
+                iv = int(r["interval_sec"] or 60)
+                offline_after = max(int(iv * 2.5), iv + 30)
+                if (now - int(r["last_seen"])) > offline_after:
+                    self._conn.execute(
+                        "UPDATE nodes SET alert_offline = 1 WHERE node_id = ?",
+                        (r["node_id"],),
+                    )
+                    try:
+                        lans = json.loads(r["lan_ips"])
+                    except Exception:
+                        lans = []
+                    newly_offline.append(
+                        {
+                            "node_id": r["node_id"],
+                            "os_tag": r["os_tag"],
+                            "wan_ip": r["wan_ip"],
+                            "lan_ips": lans,
+                            "interval_sec": iv,
+                            "last_seen": int(r["last_seen"]),
+                        }
+                    )
+                    LOG.warning("Node went offline: id=%s last_seen=%d", r["node_id"], r["last_seen"])
+        return newly_offline
 
     def list_dashboard_data(self, now_ts: int | None = None, history_limit: int = 50) -> dict[str, Any]:
         now = int(time.time()) if now_ts is None else now_ts
@@ -286,6 +356,8 @@ class SupipHTTPServer(ThreadingHTTPServer):
         auth_password: str | None,
         trust_proxy: bool = False,
         max_clock_skew: int = 120,
+        notifier: EmailNotifier | None = None,
+        watchdog_interval: float = 15.0,
     ) -> None:
         self.store = store
         self.bundle = bundle
@@ -293,8 +365,46 @@ class SupipHTTPServer(ThreadingHTTPServer):
         self.auth_password = auth_password
         self.trust_proxy = trust_proxy
         self.max_clock_skew = max_clock_skew
+        self.notifier = notifier or EmailNotifier(EmailConfig(enabled=False))
         self.nonce_cache = NonceCache(ttl_seconds=max(60, max_clock_skew * 2))
+        self._watchdog_interval = max(1.0, float(watchdog_interval))
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
         super().__init__(server_address, SupipRequestHandler)
+        if self.notifier.config.is_ready:
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop, name="supip-offline-watchdog", daemon=True
+            )
+            self._watchdog_thread.start()
+
+    def check_offline_nodes(self, now_ts: int | None = None) -> int:
+        now = int(time.time()) if now_ts is None else now_ts
+        newly_offline = self.store.detect_newly_offline(now_ts=now)
+        for item in newly_offline:
+            self.notifier.notify_offline(
+                node_id=item["node_id"],
+                os_tag=item["os_tag"],
+                wan_ip=item["wan_ip"],
+                lan_ips=item["lan_ips"],
+                interval_sec=item["interval_sec"],
+                last_seen=item["last_seen"],
+                detected_at=now,
+            )
+        return len(newly_offline)
+
+    def _watchdog_loop(self) -> None:
+        while not self._watchdog_stop.wait(timeout=self._watchdog_interval):
+            try:
+                self.check_offline_nodes()
+            except Exception as exc:
+                LOG.error("Offline watchdog error: %s", exc)
+
+    def server_close(self) -> None:
+        self._watchdog_stop.set()
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            self._watchdog_thread.join(timeout=2.0)
+        self.notifier.close()
+        super().server_close()
 
 
 def _is_private_or_loopback(ip_str: str) -> bool:
@@ -387,6 +497,7 @@ class SupipRequestHandler(BaseHTTPRequestHandler):
             if not self._require_basic_auth():
                 return
             data = self.server.store.list_dashboard_data()
+            data["email"] = self.server.notifier.status_summary()
             self._send_json(200, data)
             return
 
@@ -408,6 +519,13 @@ class SupipRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/test-email":
+            if not self._require_basic_auth():
+                return
+            ok, msg = self.server.notifier.send_test_email()
+            self._send_json(200 if ok else 400, {"ok": 1 if ok else 0, "msg": msg})
+            return
+
         if path != "/api/report":
             self._send_json(404, {"err": "not_found"})
             return
@@ -457,10 +575,49 @@ class SupipRequestHandler(BaseHTTPRequestHandler):
         wan_ip = reported_wan if (reported_wan and _is_private_or_loopback(observed_ip)) else observed_ip
 
         try:
-            self.server.store.upsert_report(payload, wan_ip=wan_ip, now_ts=now_ts)
+            events = self.server.store.upsert_report(payload, wan_ip=wan_ip, now_ts=now_ts)
         except ValueError as exc:
             self._send_json(400, {"err": str(exc)})
             return
+
+        # Dispatch async email alerts (never blocks HTTP response)
+        if events["recovered_from_offline"]:
+            self.server.notifier.notify_online_recovery(
+                node_id=events["node_id"],
+                os_tag=events["os_tag"],
+                wan_ip=events["wan_ip"],
+                lan_ips=events["lan_ips"],
+                downtime_sec=events["downtime_sec"],
+                recovered_at=now_ts,
+            )
+        if events["wan_changed"]:
+            old_wan, new_wan = events["wan_changed"]
+            self.server.notifier.notify_ip_change(
+                node_id=events["node_id"],
+                os_tag=events["os_tag"],
+                kind="wan",
+                old_ip=old_wan,
+                new_ip=new_wan,
+                wan_ip=events["wan_ip"],
+                lan_ips=events["lan_ips"],
+                mem_used_mib=events["mem_used_mib"],
+                mem_total_mib=events["mem_total_mib"],
+                changed_at=now_ts,
+            )
+        if events["lan_changed"]:
+            old_lan, new_lan = events["lan_changed"]
+            self.server.notifier.notify_ip_change(
+                node_id=events["node_id"],
+                os_tag=events["os_tag"],
+                kind="lan",
+                old_ip=old_lan,
+                new_ip=new_lan,
+                wan_ip=events["wan_ip"],
+                lan_ips=events["lan_ips"],
+                mem_used_mib=events["mem_used_mib"],
+                mem_total_mib=events["mem_total_mib"],
+                changed_at=now_ts,
+            )
 
         # Minimal 8-byte response to keep bandwidth minimal
         self._send_bytes(200, b'{"ok":1}', "application/json")
@@ -545,6 +702,12 @@ def main(argv: list[str] | None = None) -> int:
             auth_password,
         )
 
+    email_raw = dict(cfg.get("email") or {})
+    if os.environ.get("SUPIP_SMTP_PASSWORD"):
+        email_raw["password"] = os.environ["SUPIP_SMTP_PASSWORD"]
+    email_cfg = EmailConfig.from_dict(email_raw)
+    notifier = EmailNotifier(email_cfg)
+
     bundle = load_key_bundle(key_path)
     store = NodeStore(db_path)
     httpd = SupipHTTPServer(
@@ -555,6 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         auth_password=auth_password,
         trust_proxy=trust_proxy,
         max_clock_skew=max_skew,
+        notifier=notifier,
     )
 
     def _shutdown(_signum: int, _frame: Any) -> None:

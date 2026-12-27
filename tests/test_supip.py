@@ -21,6 +21,7 @@ from supip.crypto_util import (
     load_key_bundle,
     verify_and_decrypt,
 )
+from supip.notifier import EmailConfig, EmailNotifier
 from supip.server import NodeStore, SupipHTTPServer
 from supip.sysinfo import collect_metrics, get_memory_mib
 
@@ -242,6 +243,167 @@ class EndToEndServerTests(unittest.TestCase):
         future = int(time.time()) + 1000
         data_future = self.store.list_dashboard_data(now_ts=future)
         self.assertFalse(data_future["nodes"][0]["online"])
+
+
+class EmailAlertTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.td = self.tmpdir.name
+        keygen.main(["-o", self.td])
+        self.srv_bundle = load_key_bundle(os.path.join(self.td, "server.pem"))
+        self.cli_bundle = load_key_bundle(os.path.join(self.td, "client.pem"))
+        self.store = NodeStore(os.path.join(self.td, "alerts.db"))
+        self.sent_emails: list[tuple[list[str], str, str]] = []
+
+        def fake_send(recipients: list[str], subject: str, body: str) -> None:
+            self.sent_emails.append((list(recipients), subject, body))
+
+        email_cfg = EmailConfig.from_dict(
+            {
+                "enabled": True,
+                "smtp_host": "smtp.example.com",
+                "smtp_port": 465,
+                "security": "ssl",
+                "username": "bot@example.com",
+                "password": "secret",
+                "from": "supip <bot@example.com>",
+                "to": ["all-admin@example.com"],
+                "recipients": [
+                    {
+                        "email": "ip-watcher@example.com",
+                        "events": ["ip_change"],
+                        "nodes": ["*"],
+                    },
+                    {
+                        "email": "prod-oncall@example.com",
+                        "events": ["offline", "online"],
+                        "nodes": ["prod-*"],
+                    },
+                ],
+                "events": {
+                    "wan_ip_change": True,
+                    "lan_ip_change": True,
+                    "offline": True,
+                    "online_recovery": True,
+                },
+                "cooldown_seconds": 0,
+            }
+        )
+        self.notifier = EmailNotifier(email_cfg, send_func=fake_send)
+        self.httpd = SupipHTTPServer(
+            ("127.0.0.1", 0),
+            store=self.store,
+            bundle=self.srv_bundle,
+            auth_user="admin",
+            auth_password="pw",
+            trust_proxy=True,
+            notifier=self.notifier,
+            watchdog_interval=60.0,
+        )
+        self.base_url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.store.close()
+        self.tmpdir.cleanup()
+
+    def _auth_header(self) -> dict[str, str]:
+        tok = base64.b64encode(b"admin:pw").decode("ascii")
+        return {"Authorization": f"Basic {tok}"}
+
+    def _report(self, node_id: str, wan_ip: str, lan_ip: str) -> None:
+        payload = {
+            "id": node_id,
+            "ts": int(time.time()),
+            "st": 1,
+            "mu": 2048,
+            "mt": 8192,
+            "up": 1200,
+            "lan": [lan_ip],
+            "os": "linux",
+            "iv": 60,
+        }
+        wire = encrypt_and_sign(payload, self.cli_bundle)
+        req = urllib.request.Request(
+            f"{self.base_url}/api/report",
+            data=wire,
+            headers={"Content-Type": "application/json", "X-Forwarded-For": wan_ip},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+
+    def test_ip_change_offline_recovery_and_permissions(self) -> None:
+        # 1. Initial report -> no alert emails yet
+        self._report("prod-web-1", "203.0.113.1", "10.0.0.5")
+        self.notifier.flush()
+        self.assertEqual(len(self.sent_emails), 0)
+
+        # 2. WAN IP change -> all-admin + ip-watcher notified (NOT prod-oncall)
+        self._report("prod-web-1", "203.0.113.99", "10.0.0.5")
+        self.notifier.flush()
+        self.assertEqual(len(self.sent_emails), 1)
+        recips, subj, body = self.sent_emails[0]
+        self.assertEqual(set(recips), {"all-admin@example.com", "ip-watcher@example.com"})
+        self.assertIn("公网 IP", subj)
+        self.assertIn("203.0.113.99", body)
+
+        # 3. Trigger offline watchdog in the future -> all-admin + prod-oncall notified (NOT ip-watcher)
+        future_ts = int(time.time()) + 500
+        count = self.httpd.check_offline_nodes(now_ts=future_ts)
+        self.assertEqual(count, 1)
+        self.notifier.flush()
+        self.assertEqual(len(self.sent_emails), 2)
+        recips_off, subj_off, _ = self.sent_emails[1]
+        self.assertEqual(set(recips_off), {"all-admin@example.com", "prod-oncall@example.com"})
+        self.assertIn("断开", subj_off)
+
+        # 4. Calling watchdog again while still offline must NOT duplicate alert
+        self.assertEqual(self.httpd.check_offline_nodes(now_ts=future_ts + 60), 0)
+        self.notifier.flush()
+        self.assertEqual(len(self.sent_emails), 2)
+
+        # 5. Node reports again -> recovery email sent to all-admin + prod-oncall
+        self._report("prod-web-1", "203.0.113.99", "10.0.0.5")
+        self.notifier.flush()
+        self.assertEqual(len(self.sent_emails), 3)
+        recips_rec, subj_rec, _ = self.sent_emails[2]
+        self.assertEqual(set(recips_rec), {"all-admin@example.com", "prod-oncall@example.com"})
+        self.assertIn("恢复", subj_rec)
+
+        # 6. Non-prod node goes offline -> prod-oncall should NOT receive dev-mac's alert
+        self._report("dev-mac", "198.51.100.2", "192.168.1.9")
+        self.httpd.check_offline_nodes(now_ts=int(time.time()) + 500)
+        self.notifier.flush()
+        dev_emails = [e for e in self.sent_emails if "dev-mac" in e[1]]
+        self.assertEqual(len(dev_emails), 1)
+        self.assertEqual(dev_emails[0][0], ["all-admin@example.com"])
+
+        # 7. Test email endpoint requires Basic Auth and sends to all configured recipients
+        req_unauth = urllib.request.Request(f"{self.base_url}/api/test-email", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_unauth, timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
+
+        before_test = len(self.sent_emails)
+        req_ok = urllib.request.Request(
+            f"{self.base_url}/api/test-email",
+            headers=self._auth_header(),
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ok, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            res = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(res["ok"], 1)
+        self.assertEqual(len(self.sent_emails), before_test + 1)
+        self.assertEqual(
+            set(self.sent_emails[-1][0]),
+            {"all-admin@example.com", "ip-watcher@example.com", "prod-oncall@example.com"},
+        )
 
 
 if __name__ == "__main__":

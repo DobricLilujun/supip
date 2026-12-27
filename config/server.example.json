@@ -6,5 +6,33 @@
   "user": "admin",
   "password": "CHANGE_ME_STRONG_PASSWORD",
   "trust_proxy": false,
-  "max_skew": 120
+  "max_skew": 120,
+  "email": {
+    "enabled": false,
+    "smtp_host": "smtp.qq.com",
+    "smtp_port": 465,
+    "security": "ssl",
+    "username": "sender@qq.com",
+    "password": "YOUR_SMTP_AUTH_CODE",
+    "from": "supip Monitor <sender@qq.com>",
+    "to": [
+      "admin1@example.com",
+      "admin2@example.com"
+    ],
+    "recipients": [
+      {
+        "email": "ops-only-offline@example.com",
+        "events": ["offline", "online"],
+        "nodes": ["prod-*"]
+      }
+    ],
+    "events": {
+      "wan_ip_change": true,
+      "lan_ip_change": true,
+      "offline": true,
+      "online_recovery": true
+    },
+    "cooldown_seconds": 300,
+    "timeout": 15
+  }
 }

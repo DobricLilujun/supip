@@ -115,6 +115,8 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="sub" id="metaLine">正在加载数据...</div>
     </div>
     <div class="controls">
+      <span class="muted" id="emailBadge"></span>
+      <button id="testEmailBtn" type="button" style="display:none">发送测试邮件</button>
       <button id="toggleAutoBtn" type="button">自动刷新: 开 (15s)</button>
       <button id="refreshBtn" type="button">立即刷新</button>
     </div>
@@ -415,6 +417,16 @@ DASHBOARD_HTML = """<!doctype html>
         document.getElementById("statOffline").textContent = String(nodes.length - online);
         document.getElementById("statChanges").textContent = String(history.length);
         document.getElementById("metaLine").textContent = "最后更新: " + fmtTime(data.server_time);
+        const emailInfo = data.email || {};
+        const emailBadge = document.getElementById("emailBadge");
+        const testBtn = document.getElementById("testEmailBtn");
+        if (emailInfo.enabled) {
+          emailBadge.textContent = "邮件提醒: 已启用 (" + (emailInfo.recipient_count || 0) + " 个邮箱)";
+          testBtn.style.display = "inline-block";
+        } else {
+          emailBadge.textContent = "邮件提醒: 未启用";
+          testBtn.style.display = "none";
+        }
         renderNodes(nodes, data.server_time);
         renderHistory(history);
       })
@@ -429,6 +441,23 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   document.getElementById("refreshBtn").onclick = loadData;
+  document.getElementById("testEmailBtn").onclick = function () {
+    const btn = this;
+    btn.disabled = true;
+    btn.textContent = "发送中...";
+    fetch("/api/test-email", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        alert(res.msg || (res.ok ? "测试邮件已发送" : "发送失败"));
+      })
+      .catch(function (err) {
+        alert("请求失败: " + err.message);
+      })
+      .finally(function () {
+        btn.disabled = false;
+        btn.textContent = "发送测试邮件";
+      });
+  };
   document.getElementById("toggleAutoBtn").onclick = function () {
     autoRefresh = !autoRefresh;
     this.textContent = autoRefresh ? "自动刷新: 开 (15s)" : "自动刷新: 关";

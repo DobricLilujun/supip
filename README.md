@@ -13,10 +13,11 @@
 1. [流量与安全设计](#流量与安全设计)
 2. [第一步：生成 RSA 密钥](#第一步生成-rsa-密钥)
 3. [第二步：部署 Linux 服务端](#第二步部署-linux-服务端)
-4. [第三步：Windows 客户端完整使用指南](#第三步windows-客户端完整使用指南)
-5. [第四步：macOS 客户端完整使用指南](#第四步macos-客户端完整使用指南)
-6. [第五步：Linux 客户端使用指南](#第五步linux-客户端使用指南)
-7. [配置参数与常见问题排查](#配置参数与常见问题排查)
+4. [服务端邮件提醒配置（多邮箱与权限）](#服务端邮件提醒配置多邮箱与权限)
+5. [第三步：Windows 客户端完整使用指南](#第三步windows-客户端完整使用指南)
+6. [第四步：macOS 客户端完整使用指南](#第四步macos-客户端完整使用指南)
+7. [第五步：Linux 客户端使用指南](#第五步linux-客户端使用指南)
+8. [配置参数与常见问题排查](#配置参数与常见问题排查)
 
 ---
 
@@ -105,6 +106,71 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now supip-server
 sudo journalctl -u supip-server -f
 ```
+
+---
+
+## 服务端邮件提醒配置（多邮箱与权限）
+
+服务端内置纯标准库 SMTP 异步告警模块，支持在 **公网/内网 IP 变更**、**节点沟通断开（离线）** 及 **重新上线恢复** 时自动发送邮件，且支持指定多个收件人邮箱并按**事件类型 / 节点名称**分配不同邮箱的接收权限。
+
+### 1. 在 `config/server.json` 中配置 `email`
+
+```json
+"email": {
+  "enabled": true,
+  "smtp_host": "smtp.qq.com",
+  "smtp_port": 465,
+  "security": "ssl",
+  "username": "你的发件邮箱@qq.com",
+  "password": "SMTP授权码（非登录密码）",
+  "from": "supip 监控 <你的发件邮箱@qq.com>",
+  "to": [
+    "admin1@example.com",
+    "admin2@example.com"
+  ],
+  "recipients": [
+    {
+      "email": "ip-watcher@example.com",
+      "events": ["ip_change"],
+      "nodes": ["*"]
+    },
+    {
+      "email": "oncall@example.com",
+      "events": ["offline", "online"],
+      "nodes": ["prod-*", "office-win"]
+    }
+  ],
+  "events": {
+    "wan_ip_change": true,
+    "lan_ip_change": true,
+    "offline": true,
+    "online_recovery": true
+  },
+  "cooldown_seconds": 300,
+  "timeout": 15
+}
+```
+
+### 2. 多邮箱与权限说明
+
+- **`to`（简单多邮箱列表）**：写入的所有邮箱都会接收所有已开启的告警事件（适合大多数场景）。
+- **`recipients`（精细权限规则，可选）**：可为每个邮箱单独限定：
+  - `events`：允许接收的事件类型，可选 `"*"`、`"ip_change"`（含公网与内网）、`"wan_ip_change"`、`"lan_ip_change"`、`"offline"`（沟通断开）、`"online"`（恢复上线）。
+  - `nodes`：允许接收哪些节点的告警，支持通配符（如 `["*"]`、`["prod-*"]`、`["win-office-01"]`）。
+- 也可通过环境变量 `SUPIP_SMTP_PASSWORD` 传入 SMTP 授权码，避免明文写在配置文件里。
+
+### 3. 常见邮箱 SMTP 参数速查
+
+| 邮箱服务商 | `smtp_host` | `smtp_port` | `security` | 密码说明 |
+| --- | --- | --- | --- | --- |
+| QQ 邮箱 | `smtp.qq.com` | `465` | `ssl` | 需在 QQ 邮箱设置 → POP3/SMTP 中生成 **授权码** |
+| 163 邮箱 | `smtp.163.com` | `465` | `ssl` | 需在邮箱设置中开启 SMTP 并生成 **授权密码** |
+| Gmail | `smtp.gmail.com` | `465` | `ssl` | 需开启两步验证并创建 **App Password（应用专用密码）** |
+| Outlook / 365 | `smtp.office365.com` | `587` | `starttls` | 账号密码或应用密码 |
+
+### 4. 一键测试邮件
+
+重启服务端后，打开 Web 监控面板右上角即可看到 **`邮件提醒: 已启用 (N 个邮箱)`**，点击 **`发送测试邮件`** 按钮即可立即验证 SMTP 配置与所有收件人是否能正常收到邮件。
 
 ---
 
