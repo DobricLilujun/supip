@@ -1,4 +1,4 @@
-"""Cross-platform system info collection (Windows & Linux) using Python stdlib only."""
+"""Cross-platform system info collection (Windows, macOS & Linux) using Python stdlib only."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def get_os_tag() -> str:
 
 
 def get_memory_mib() -> tuple[int, int]:
-    """Return (used_mib, total_mib) on Windows and Linux without third-party packages."""
+    """Return (used_mib, total_mib) on Windows, macOS, and Linux without third-party packages."""
     if sys.platform == "win32":
         return _get_memory_mib_windows()
     if sys.platform.startswith("linux"):
@@ -129,6 +129,19 @@ def get_uptime_seconds() -> int:
                 return int(float(f.read().split()[0]))
         except Exception:
             return 0
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "kern.boottime"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            )
+            m = re.search(r"sec\s*=\s*(\d+)", out)
+            if m:
+                return max(0, int(time.time()) - int(m.group(1)))
+        except Exception:
+            return 0
     return 0
 
 
@@ -188,6 +201,20 @@ def get_lan_ips(target_host: str | None = None, target_port: int = 80, max_ips: 
             )
             for line in out.splitlines():
                 m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+                if m:
+                    _add(m.group(1))
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["ifconfig"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            )
+            for line in out.splitlines():
+                m = re.search(r"^\s*inet\s+(\d+\.\d+\.\d+\.\d+)\s+netmask\b", line)
                 if m:
                     _add(m.group(1))
         except Exception:
