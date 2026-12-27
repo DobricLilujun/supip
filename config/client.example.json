@@ -1,0 +1,8 @@
+{
+  "server": "http://YOUR_SERVER_IP:8787",
+  "key": "./keys/client.pem",
+  "interval": 60,
+  "id": "my-host-01",
+  "timeout": 10,
+  "public_ip_url": ""
+}

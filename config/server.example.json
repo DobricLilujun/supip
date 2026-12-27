@@ -1,0 +1,10 @@
+{
+  "host": "0.0.0.0",
+  "port": 8787,
+  "key": "./keys/server.pem",
+  "db": "./data/supip.db",
+  "user": "admin",
+  "password": "CHANGE_ME_STRONG_PASSWORD",
+  "trust_proxy": false,
+  "max_skew": 120
+}

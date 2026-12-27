@@ -1,0 +1,14 @@
+[Unit]
+Description=supip Status & IP Monitor Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/supip
+ExecStart=/usr/bin/python3 -m supip.server -c /opt/supip/config/server.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

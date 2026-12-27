@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+keys/
+data/
+*.pem
+*.db
+*.db-wal
+*.db-shm
+config/client.json
+config/server.json
